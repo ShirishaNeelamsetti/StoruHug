@@ -1,7 +1,9 @@
-import 'package:flutter/material.dart';
+import 'package:material_ui/material_ui.dart';
 import 'package:provider/provider.dart';
 
 import '../providers/songlist_provider.dart';
+import '../widgets/story_cover_image.dart';
+import '../widgets/story_download_action.dart';
 import 'mini_player.dart';
 import 'selectedsong.dart';
 
@@ -19,7 +21,6 @@ class SongsListPage extends StatelessWidget {
         ),
         centerTitle: true,
       ),
-
       body: Consumer<SonglistProvider>(
         builder: (context, provider, child) {
           if (provider.isSongsLoading) {
@@ -52,15 +53,11 @@ class SongsListPage extends StatelessWidget {
                         fontWeight: FontWeight.bold,
                       ),
                     ),
-
                     const SizedBox(width: 15),
-                    // Inside the Age Group Row:
-
                     const SizedBox(width: 15),
-
                     Expanded(
                       child: DropdownButtonFormField<String>(
-                        value: provider.selectedAgeGroup,
+                        initialValue: provider.selectedAgeGroup,
                         decoration: InputDecoration(
                           border: OutlineInputBorder(
                             borderRadius: BorderRadius.circular(10),
@@ -70,7 +67,6 @@ class SongsListPage extends StatelessWidget {
                             vertical: 8,
                           ),
                         ),
-
                         items: provider.ageGroups.map((age) {
                           return DropdownMenuItem<String>(
                             value: age,
@@ -79,7 +75,6 @@ class SongsListPage extends StatelessWidget {
                             ),
                           );
                         }).toList(),
-
                         onChanged: (value) {
                           if (value != null) {
                             provider.filterByAgeGroup(value);
@@ -122,6 +117,7 @@ class SongsListPage extends StatelessWidget {
                     ),
                   ],
                 ),
+
               // Song List
               Expanded(
                 child: filteredSongs.isEmpty
@@ -131,51 +127,46 @@ class SongsListPage extends StatelessWidget {
                     : ListView.builder(
                         padding: const EdgeInsets.all(16),
                         itemCount: filteredSongs.length,
-
                         itemBuilder: (context, index) {
-                          final song = filteredSongs[index];
+                          final song = Map<String, dynamic>.from(
+                            filteredSongs[index] as Map,
+                          );
+                          final songId = song['id'];
+                          final isDownloaded = provider.isSongDownloaded(songId);
 
                           return Card(
                             margin: const EdgeInsets.only(bottom: 15),
                             clipBehavior: Clip.antiAlias,
                             child: ListTile(
                               contentPadding: const EdgeInsets.all(10),
-
-                              leading: ClipRRect(
-                                borderRadius: BorderRadius.circular(10),
-                                child: Image.network(
-                                  song['coverImageUrl'] ?? '',
-                                  width: 65,
-                                  height: 65,
-                                  fit: BoxFit.cover,
-                                  errorBuilder: (context, error, stackTrace) {
-                                    return Container(
-                                      width: 65,
-                                      height: 65,
-                                      color: Colors.deepPurple.shade100,
-                                      child: const Icon(Icons.music_note),
-                                    );
-                                  },
-                                ),
+                              leading: StoryCoverImage(
+                                localPath: provider.localCoverPath(songId),
+                                networkUrl: song['coverImageUrl'] as String?,
+                                width: 65,
+                                height: 65,
+                                borderRadius: 10,
                               ),
-
                               title: Text(
                                 song['title'] ?? '',
                                 style: const TextStyle(
                                   fontWeight: FontWeight.bold,
                                 ),
                               ),
-
                               subtitle: Text(
-                                'Age: ${song['ageGroup']}  •  ${song['length']}',
+                                'Age: ${song['ageGroup']}  •  ${song['length']}'
+                                '${isDownloaded ? '  •  Offline ✓' : ''}',
                               ),
-
-                              trailing: const Icon(
-                                Icons.play_circle_fill,
-                                color: Colors.deepPurple,
-                                size: 35,
+                              trailing: Row(
+                                mainAxisSize: MainAxisSize.min,
+                                children: [
+                                  StoryDownloadAction(song: song),
+                                  const Icon(
+                                    Icons.play_circle_fill,
+                                    color: Colors.deepPurple,
+                                    size: 32,
+                                  ),
+                                ],
                               ),
-
                               onTap: () async {
                                 await provider.selectSong(song);
 

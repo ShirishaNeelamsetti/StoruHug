@@ -2,10 +2,11 @@ import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 
-import 'package:flutter/material.dart';
+import 'package:flutter/foundation.dart';
 import 'package:flutter/services.dart';
 import 'package:http/http.dart' as http;
 import 'package:just_audio/just_audio.dart';
+import 'package:just_audio_background/just_audio_background.dart';
 import 'package:path_provider/path_provider.dart';
 
 import '../services/sharedpreferences_service.dart';
@@ -19,66 +20,133 @@ class SonglistProvider extends ChangeNotifier {
   Map<String, int>? previoussong = {};
 
   // Offline download state
-  Map<dynamic, String> downloadedPaths = {}; // songId -> local file path
+  Map<dynamic, String> downloadedPaths = {}; // songId -> local audio path
+  Map<dynamic, String> downloadedCoverPaths = {}; // songId -> local cover path
   Map<dynamic, double> downloadProgress = {}; // songId -> 0.0 to 1.0
 
   bool isLoading = false;
   bool isSongsLoading = false;
   String? errorMessage;
+  String? downloadErrorMessage;
   double playbackSpeed = 1.0;
 
   StreamSubscription<Duration>? _positionSub;
+  StreamSubscription<PlayerState>? _playerStateSub;
   int _lastSavedSecond = -1;
+  bool _wasPlaying = false;
 
   SonglistProvider() {
     _listenToPosition();
+    _listenToPlayerState();
   }
 
   bool isSongDownloaded(dynamic songId) => downloadedPaths.containsKey(songId);
   bool isSongDownloading(dynamic songId) => downloadProgress.containsKey(songId);
+  String? localCoverPath(dynamic songId) => downloadedCoverPaths[songId];
 
-  // Scan local directory for existing offline audio files
+  bool get isPlayingOffline =>
+      selectedsongs.isNotEmpty && isSongDownloaded(selectedsongs['id']);
+
+  Future<Directory> _getStoriesDirectory() async {
+    final dir = await getApplicationDocumentsDirectory();
+    final storiesDir = Directory('${dir.path}/stories');
+    if (!await storiesDir.exists()) {
+      await storiesDir.create(recursive: true);
+    }
+    return storiesDir;
+  }
+
+  // Scan local directory for existing offline audio and cover files
   Future<void> loadDownloadedSongs() async {
+    if (kIsWeb) return;
     try {
       final dir = await getApplicationDocumentsDirectory();
       final storiesDir = Directory('${dir.path}/stories');
       if (!await storiesDir.exists()) return;
 
-      final Map<dynamic, String> found = {};
+      final Map<dynamic, String> foundAudio = {};
+      final Map<dynamic, String> foundCovers = {};
       for (final song in songs) {
         final id = song['id'];
-        final file = File('${storiesDir.path}/story_$id.mp3');
-        if (await file.exists() && await file.length() > 0) {
-          found[id] = file.path;
+        final audioFile = File('${storiesDir.path}/story_$id.mp3');
+        if (await audioFile.exists() && await audioFile.length() > 0) {
+          foundAudio[id] = audioFile.path;
+        }
+        final coverFile = File('${storiesDir.path}/cover_$id.jpg');
+        if (await coverFile.exists() && await coverFile.length() > 0) {
+          foundCovers[id] = coverFile.path;
         }
       }
-      downloadedPaths = found;
+      downloadedPaths = foundAudio;
+      downloadedCoverPaths = foundCovers;
       notifyListeners();
     } catch (e) {
       debugPrint('Error scanning downloaded songs: $e');
     }
   }
 
-  // Download audio file with streaming progress
-  Future<void> downloadSong(Map<String, dynamic> song) async {
+  Future<String?> _resolveLocalAudioPath(dynamic songId) async {
+    if (kIsWeb || songId == null) return null;
+
+    final cached = downloadedPaths[songId];
+    if (cached != null) {
+      final file = File(cached);
+      if (await file.exists() && await file.length() > 0) {
+        return cached;
+      }
+    }
+
+    final dir = await getApplicationDocumentsDirectory();
+    final fallbackFile = File('${dir.path}/stories/story_$songId.mp3');
+    if (await fallbackFile.exists() && await fallbackFile.length() > 0) {
+      downloadedPaths[songId] = fallbackFile.path;
+      return fallbackFile.path;
+    }
+
+    return null;
+  }
+
+  Future<void> _downloadCoverImage(
+    dynamic songId,
+    String? coverUrl,
+    Directory storiesDir,
+  ) async {
+    if (coverUrl == null || coverUrl.isEmpty) return;
+    try {
+      final coverFile = File('${storiesDir.path}/cover_$songId.jpg');
+      final response = await http.get(Uri.parse(coverUrl));
+      if (response.statusCode == 200 && response.bodyBytes.isNotEmpty) {
+        await coverFile.writeAsBytes(response.bodyBytes);
+        downloadedCoverPaths[songId] = coverFile.path;
+      }
+    } catch (_) {
+      // Best-effort cover cache; audio offline playback does not depend on it.
+    }
+  }
+
+  // Download audio file with streaming progress for offline playback
+  Future<bool> downloadSong(Map<String, dynamic> song) async {
+    if (kIsWeb) {
+      downloadErrorMessage = 'Offline downloads are not supported on Web.';
+      notifyListeners();
+      return false;
+    }
+
     final id = song['id'];
     final url = song['audioUrl'] as String?;
-    if (id == null || url == null || isSongDownloading(id)) return;
+    if (id == null || url == null || isSongDownloading(id)) return false;
 
+    downloadErrorMessage = null;
     downloadProgress[id] = 0.0;
     notifyListeners();
 
     http.Client? client;
     IOSink? sink;
+    File? tempFile;
 
     try {
-      final dir = await getApplicationDocumentsDirectory();
-      final storiesDir = Directory('${dir.path}/stories');
-      if (!await storiesDir.exists()) {
-        await storiesDir.create(recursive: true);
-      }
-
-      final tempFile = File('${storiesDir.path}/story_$id.tmp');
+      final storiesDir = await _getStoriesDirectory();
+      tempFile = File('${storiesDir.path}/story_$id.tmp');
       final finalFile = File('${storiesDir.path}/story_$id.mp3');
 
       client = http.Client();
@@ -111,22 +179,43 @@ class SonglistProvider extends ChangeNotifier {
       }
       await tempFile.rename(finalFile.path);
 
+      await _downloadCoverImage(
+        id,
+        song['coverImageUrl'] as String?,
+        storiesDir,
+      );
+
       downloadProgress.remove(id);
       downloadedPaths[id] = finalFile.path;
       notifyListeners();
+      return true;
     } catch (e) {
       await sink?.close();
+      if (tempFile != null && await tempFile.exists()) {
+        try {
+          await tempFile.delete();
+        } catch (_) {}
+      }
       downloadProgress.remove(id);
-      errorMessage = 'Download failed: $e';
+      downloadErrorMessage = 'Download failed: $e';
       notifyListeners();
+      return false;
     } finally {
       client?.close();
     }
   }
 
-  // Delete a downloaded audio file
+  // Delete a downloaded audio file (and cached cover if present)
   Future<void> deleteDownloadedSong(dynamic songId) async {
+    if (kIsWeb) return;
     try {
+      final isCurrent = selectedsongs['id'] == songId;
+      final savedPosition = isCurrent ? player.position : null;
+
+      if (isCurrent) {
+        await player.stop();
+      }
+
       final path = downloadedPaths[songId];
       if (path != null) {
         final file = File(path);
@@ -134,10 +223,24 @@ class SonglistProvider extends ChangeNotifier {
           await file.delete();
         }
       }
+
+      final coverPath = downloadedCoverPaths[songId];
+      if (coverPath != null) {
+        final coverFile = File(coverPath);
+        if (await coverFile.exists()) {
+          await coverFile.delete();
+        }
+      }
+
       downloadedPaths.remove(songId);
+      downloadedCoverPaths.remove(songId);
       notifyListeners();
+
+      if (isCurrent) {
+        await initializePlayer(initialPosition: savedPosition);
+      }
     } catch (e) {
-      errorMessage = 'Unable to delete download: $e';
+      downloadErrorMessage = 'Unable to delete download: $e';
       notifyListeners();
     }
   }
@@ -152,6 +255,16 @@ class SonglistProvider extends ChangeNotifier {
           _saveCurrentProgress();
         }
       }
+    });
+  }
+
+  // Save progress immediately if paused from lock screen / notification controls
+  void _listenToPlayerState() {
+    _playerStateSub = player.playerStateStream.listen((state) {
+      if (_wasPlaying && !state.playing && selectedsongs.isNotEmpty) {
+        _saveCurrentProgress();
+      }
+      _wasPlaying = state.playing;
     });
   }
 
@@ -220,7 +333,8 @@ class SonglistProvider extends ChangeNotifier {
     return true;
   }
 
-  // Initialize audio player: uses local file if downloaded, otherwise streams URL
+  // Initialize audio player with MediaItem metadata for background & lock-screen controls.
+  // Plays from local file when downloaded (offline), otherwise streams from URL.
   Future<void> initializePlayer({Duration? initialPosition}) async {
     try {
       isLoading = true;
@@ -232,17 +346,41 @@ class SonglistProvider extends ChangeNotifier {
       await player.setSpeed(playbackSpeed);
 
       final songId = selectedsongs['id'];
-      final localPath = downloadedPaths[songId];
+      final localPath = await _resolveLocalAudioPath(songId);
+      final localCover = downloadedCoverPaths[songId];
+      final coverUrl = selectedsongs['coverImageUrl'] as String?;
 
-      if (localPath != null && await File(localPath).exists()) {
-        await player.setFilePath(localPath);
+      Uri? artUri;
+      if (!kIsWeb && localCover != null && await File(localCover).exists()) {
+        artUri = Uri.file(localCover);
+      } else if (coverUrl != null && coverUrl.isNotEmpty) {
+        artUri = Uri.tryParse(coverUrl);
+      }
+
+      final mediaItem = MediaItem(
+        id: songId.toString(),
+        album: 'Age ${selectedsongs['ageGroup'] ?? ''}',
+        title: (selectedsongs['title'] as String?) ?? 'Bedtime Story',
+        artUri: artUri,
+      );
+
+      final AudioSource audioSource;
+      if (localPath != null) {
+        audioSource = AudioSource.file(localPath, tag: mediaItem);
       } else {
-        await player.setUrl(selectedsongs['audioUrl'] as String);
+        audioSource = AudioSource.uri(
+          Uri.parse(selectedsongs['audioUrl'] as String),
+          tag: mediaItem,
+        );
       }
 
-      if (initialPosition != null && initialPosition > Duration.zero) {
-        await player.seek(initialPosition);
-      }
+      await player.setAudioSource(
+        audioSource,
+        initialPosition:
+            (initialPosition != null && initialPosition > Duration.zero)
+                ? initialPosition
+                : null,
+      );
 
       isLoading = false;
       notifyListeners();
@@ -323,6 +461,7 @@ class SonglistProvider extends ChangeNotifier {
   @override
   void dispose() {
     _positionSub?.cancel();
+    _playerStateSub?.cancel();
     _saveCurrentProgress();
     player.dispose();
     super.dispose();
